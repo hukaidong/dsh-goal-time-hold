@@ -3,9 +3,11 @@
  *
  * A Host-only DSH plugin that lets an agent put its current goal into a
  * timed hold. The hold is durable in the goal's blocked reason and is made
- * visible as a one-shot Host scheduled task. The plugin owns the trusted
- * resume path: the model-facing goal tools deliberately reject a resume
- * from a scheduled-event turn.
+ * visible as a one-shot Host scheduled task. While held, the session stays
+ * responsive to other sources (human messages, jobs, subagents, scheduled
+ * events); the agent can react and can update or cancel its active hold.
+ * The plugin owns the trusted resume path: the model-facing goal tools
+ * deliberately reject a resume from a scheduled-event turn.
  */
 
 export const name = 'goal-time-hold'
@@ -55,7 +57,50 @@ const HOLD_DESCRIPTION =
   + 'and creates a visible one-shot Automation task at the deadline showing when and why the goal is held. '
   + 'The plugin automatically resumes the goal when the deadline arrives. '
   + 'Use this for real waits instead of burning goal rounds or relying on a scheduled turn to rearm the goal. '
+  + 'The goal must be active; an already held, paused, blocked, or complete goal cannot start a new hold. '
   + 'Requires a direct-human turn or the exact current goal round; a scheduled turn is rejected.'
+
+const UPDATE_PARAMETERS = {
+  type: 'object',
+  properties: {
+    until: {
+      type: 'string',
+      description: 'New deadline as an ISO 8601 timestamp with an offset. Omit to keep the current deadline.',
+    },
+    reason: {
+      type: 'string',
+      description: 'New short explanation of why the goal is waiting. Omit to keep the current reason.',
+    },
+  },
+  additionalProperties: false,
+}
+
+const UPDATE_DESCRIPTION =
+  'Update the current goal time hold. Valid only while the goal is blocked by this plugin\'s time-hold. '
+  + 'At least one of until or reason is required. The deadline, reason, visible Automation task, and timer are all updated; '
+  + 'the goal remains blocked. Any model turn in the held session may call this, including a turn opened by a human message, '
+  + 'a background job completion, a subagent settlement, or a scheduled message, so the agent can react to a changed situation.'
+
+const CANCEL_DESCRIPTION =
+  'Cancel the current goal time hold and resume the goal immediately. '
+  + 'Valid only while the goal is blocked by this plugin\'s time-hold. Removes future hold wake tasks and rearms the goal. '
+  + 'Any model turn in the held session may call this, including a turn opened by a human message, a background job completion, '
+  + 'a subagent settlement, or a scheduled message. A plain human message does not itself cancel the hold.'
+
+const CANCEL_OUTPUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    goalId: { type: 'string' },
+    revision: { type: 'integer' },
+    phase: { type: 'string' },
+    activation: { type: 'string' },
+    previousUntil: { type: 'string' },
+    previousReason: { type: 'string' },
+    cancelledTaskIds: { type: 'array', items: { type: 'string' } },
+  },
+  required: ['goalId', 'revision', 'phase', 'activation', 'previousUntil', 'previousReason', 'cancelledTaskIds'],
+}
 
 const HOLD_RENDER = (_args, value) => [{ type: 'text', text: JSON.stringify(value) }]
 
@@ -209,6 +254,63 @@ export function apply(ctx) {
     }, agent.session.id, signal)
   }
 
+  /** Find or repair the one visible Schedule task for a held goal. */
+  async function ensureHoldTask(agent, goal, hold, signal) {
+    const expectedTitle = scheduleTitle(goal, hold.reason)
+    const expectedPrompt = schedulePrompt(goal, hold.untilIso, hold.reason)
+    const tasks = await listTasks()
+    const matching = tasks.filter(task =>
+      task.status === 'active' && isHoldTask(task, agent.session.id, goal.id))
+    const good = matching.find(task =>
+      task.title === expectedTitle
+      && task.prompt === expectedPrompt
+      && Math.abs(Date.parse(task.scheduledAt) - hold.until) < 1000)
+    if (good !== undefined) {
+      for (const task of matching) {
+        if (task.id !== good.id) await deleteTask(agent, task.id)
+      }
+      return good
+    }
+    if (matching.length > 0) {
+      const existing = matching[0]
+      try {
+        const updated = await ctx.schedule.edit({
+          id: existing.id,
+          action: 'update',
+          patch: {
+            title: expectedTitle,
+            prompt: expectedPrompt,
+            timing: { kind: 'at', at: hold.untilIso },
+          },
+        }, agent.session.id, signal)
+        if (updated !== undefined && updated !== null
+          && typeof updated === 'object' && !('code' in updated)
+          && 'id' in updated && updated.status === 'active') {
+          for (const task of matching) {
+            if (task.id !== existing.id) await deleteTask(agent, task.id)
+          }
+          return updated
+        }
+      } catch (error) {
+        warn(`could not update schedule task ${existing.id}`, error)
+      }
+    }
+    const created = await createTask(agent, goal, hold, signal)
+    for (const task of matching) {
+      if (task.id !== created.id) await deleteTask(agent, task.id)
+    }
+    return created
+  }
+
+  /** Remove every active time-hold wake task for one Session. */
+  async function cancelHoldTasks(agent) {
+    const tasks = await listTasks()
+    const active = tasks.filter(task =>
+      task.status === 'active' && isHoldTask(task, agent.session.id))
+    for (const task of active) await deleteTask(agent, task.id)
+    return active.map(task => task.id)
+  }
+
   function tryResume(agent, goal, hold) {
     if (Date.now() < hold.until) return false
     try {
@@ -232,14 +334,7 @@ export function apply(ctx) {
         return
       }
       armTimer(agent, goal, hold)
-      const tasks = await listTasks()
-      const matching = tasks.filter(task =>
-        task.status === 'active' && isHoldTask(task, agent.session.id, goal.id))
-      const good = matching.find(task => Math.abs(Date.parse(task.scheduledAt) - hold.until) < 1000)
-      for (const task of matching) {
-        if (task !== good) await deleteTask(agent, task.id)
-      }
-      if (good === undefined) await createTask(agent, goal, hold)
+      await ensureHoldTask(agent, goal, hold)
       return
     }
     cancelTimer(agent.session.id)
@@ -347,6 +442,114 @@ export function apply(ctx) {
         } catch (error) {
           await deleteTask(agent, task.id)
           throw error
+        }
+      })
+    },
+  })
+
+  ctx.tools.register({
+    name: 'hold_goal_update',
+    host: 'independent',
+    description: UPDATE_DESCRIPTION,
+    parameters: UPDATE_PARAMETERS,
+    output: { schema: HOLD_OUTPUT_SCHEMA, render: HOLD_RENDER },
+    async execute(args, exec) {
+      const agent = exec.agent
+      if (agent === undefined) throw new Error('goal-time-hold: an update requires a calling Agent')
+      if (args.until === undefined && args.reason === undefined) {
+        throw new Error('goal-time-hold: hold update requires at least one of until or reason')
+      }
+      return enqueue(agent, async () => {
+        if (ctx.agents.get(agent.id) !== agent) {
+          throw new Error('goal-time-hold: the calling Agent is not the live registry instance')
+        }
+        const goal = ctx.goals.get(agent)
+        const hold = parseHold(goal)
+        if (goal === undefined || hold === undefined) {
+          throw new Error('goal-time-hold: there is no active time hold to update')
+        }
+        let untilMs = hold.until
+        let untilIso = hold.untilIso
+        if (args.until !== undefined) {
+          untilMs = Date.parse(args.until)
+          if (!Number.isFinite(untilMs)) {
+            throw new Error('goal-time-hold: until must be an ISO 8601 timestamp with an offset')
+          }
+          if (untilMs <= Date.now() + 1000) {
+            throw new Error('goal-time-hold: until must be more than one second in the future')
+          }
+          untilIso = new Date(untilMs).toISOString()
+        }
+        let reason = hold.reason
+        if (args.reason !== undefined) {
+          const next = args.reason.trim()
+          if (next === '') throw new Error('goal-time-hold: reason must not be empty')
+          reason = next
+        }
+        if (untilMs <= Date.now() + 1000) {
+          throw new Error('goal-time-hold: the hold deadline is already due; provide a future until')
+        }
+        const nextHold = { until: untilMs, untilIso, reason }
+        cancelTimer(agent.session.id)
+        ctx.goals.resume(agent, { id: goal.id, revision: goal.revision })
+        const activeGoal = ctx.goals.get(agent)
+        if (activeGoal === undefined || activeGoal.id !== goal.id || activeGoal.phase !== 'active') {
+          throw new Error('goal-time-hold: the goal changed while updating the hold')
+        }
+        const blocked = ctx.goals.block(agent, { id: activeGoal.id, revision: activeGoal.revision }, {
+          code: HOLD_CODE,
+          message: holdMessage(untilIso, reason),
+        })
+        let task
+        try {
+          task = await ensureHoldTask(agent, blocked, nextHold, exec.signal)
+        } catch (error) {
+          throw new Error(`goal-time-hold: hold updated but the wake task could not be synced: ${messageOf(error)}`)
+        }
+        armTimer(agent, blocked, nextHold)
+        return {
+          goalId: blocked.id,
+          revision: blocked.revision,
+          phase: blocked.phase,
+          activation: blocked.activation,
+          until: untilIso,
+          reason,
+          scheduleTaskId: task.id,
+          scheduleTitle: task.title,
+        }
+      })
+    },
+  })
+
+  ctx.tools.register({
+    name: 'hold_goal_cancel',
+    host: 'independent',
+    description: CANCEL_DESCRIPTION,
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    output: { schema: CANCEL_OUTPUT_SCHEMA, render: HOLD_RENDER },
+    async execute(_args, exec) {
+      const agent = exec.agent
+      if (agent === undefined) throw new Error('goal-time-hold: a cancellation requires a calling Agent')
+      return enqueue(agent, async () => {
+        if (ctx.agents.get(agent.id) !== agent) {
+          throw new Error('goal-time-hold: the calling Agent is not the live registry instance')
+        }
+        const goal = ctx.goals.get(agent)
+        const hold = parseHold(goal)
+        if (goal === undefined || hold === undefined) {
+          throw new Error('goal-time-hold: there is no active time hold to cancel')
+        }
+        cancelTimer(agent.session.id)
+        const resumed = ctx.goals.resume(agent, { id: goal.id, revision: goal.revision })
+        const cancelledTaskIds = await cancelHoldTasks(agent)
+        return {
+          goalId: resumed.id,
+          revision: resumed.revision,
+          phase: resumed.phase,
+          activation: resumed.activation,
+          previousUntil: hold.untilIso,
+          previousReason: hold.reason,
+          cancelledTaskIds,
         }
       })
     },

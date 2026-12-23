@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Goal time hold",
-    "description": "Adds the hold_goal_until tool. It blocks the current goal until an ISO time, creates a visible Automation task that records the deadline and reason, and automatically resumes the goal when the task fires. The goal must be active, and a scheduled turn cannot create a hold. The one-shot task remains in the task list after it ends."
+    "description": "Adds the hold_goal_until, hold_goal_update, and hold_goal_cancel tools. A hold blocks the current goal until an ISO time, creates a visible Automation task recording the deadline and reason, and automatically resumes the goal when the task fires. While held, human messages, background job completions, subagent settlements, and scheduled messages can still wake the session; the agent can react and update or cancel the hold. Starting a hold requires an active goal and direct-human or goal-round authority; update and cancel require an active time hold. The one-shot task remains in the task list after it ends."
   }
 }
