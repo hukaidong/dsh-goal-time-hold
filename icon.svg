@@ -1,0 +1,12 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="gth-sand" x1="14" y1="10" x2="22" y2="27" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#8DC4FF" />
+      <stop offset="1" stop-color="#3F77D8" />
+    </linearGradient>
+  </defs>
+  <path d="M11 6H25M11 30H25" stroke="#3F77D8" stroke-width="2.2" stroke-linecap="round" />
+  <path d="M12.5 7C12.5 11.5 18 12.5 18 18C18 23.5 12.5 24.5 12.5 29M23.5 7C23.5 11.5 18 12.5 18 18C18 23.5 23.5 24.5 23.5 29" stroke="#5F93D8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M15.2 10.7H20.8C20.5 13 19.3 14.4 18 15.8C16.7 14.4 15.5 13 15.2 10.7Z" fill="url(#gth-sand)" />
+  <path d="M15.2 25.3H20.8C20.5 23 19.3 21.6 18 20.2C16.7 21.6 15.5 23 15.2 25.3Z" fill="url(#gth-sand)" />
+</svg>

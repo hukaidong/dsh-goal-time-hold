@@ -1,0 +1,3 @@
+- insert:
+    - id: goal-time-hold
+      name: '@local/dsh-goal-time-hold'

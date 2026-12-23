@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Goal time hold",
+    "description": "Adds the hold_goal_until tool. It blocks the current goal until an ISO time, creates a visible Automation task that records the deadline and reason, and automatically resumes the goal when the task fires. The goal must be active, and a scheduled turn cannot create a hold. The one-shot task remains in the task list after it ends."
+  }
+}
